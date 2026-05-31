@@ -26,10 +26,12 @@ app.use(cors(corsOptions));
 app.use(async (req, res, next) => {
   if (authRquiredApis.includes(req.url.split("?")[0])) {
     const token = req.headers["x-auth"];
-    if (token === undefined || !(await isAuthorizedUser(token))) {
+    const user = token !== undefined ? await isAuthorizedUser(token) : null;
+    if (!user) {
       res.statusCode = 401;
       res.end("Unauthorized");
     } else {
+      req.user = user;
       next();
     }
   } else {

@@ -29,11 +29,22 @@ const isAuthorizedUser = (token) => {
     };
 
     const req = https.request(options, (res) => {
-      if (res.statusCode === 200) {
-        resolve(true);
-      } else {
-        resolve(false);
-      }
+      let data = "";
+      res.on("data", (chunk) => {
+        data += chunk;
+      });
+
+      res.on("end", () => {
+        if (res.statusCode === 200) {
+          try {
+            resolve(JSON.parse(data));
+          } catch (e) {
+            resolve(true);
+          }
+        } else {
+          resolve(false);
+        }
+      });
     });
 
     req.on("error", (e) => {

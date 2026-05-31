@@ -71,7 +71,7 @@ async function saveDocketData(req, res) {
     if (["docket_num", "destination"].includes(obj.key) && !obj.val) {
       handleErr({ msg: obj.key + "field is Required" }, res);
     }
-    const keysString = `${getKeysString("docket", obj)}, DESTINATION_CATEGORY, AMOUNT`;
+    const keysString = `${getKeysString("docket", obj)}, DESTINATION_CATEGORY, AMOUNT, ADDED_BY`;
     Object.entries(obj).forEach(([key, val]) => {
       if (["docket_num", "destination"].includes(key) && !val) {
         handleErr({ msg: key + " field is Required" }, res, 206);
@@ -84,7 +84,7 @@ async function saveDocketData(req, res) {
     let amount = obj.amount;
     if (Object.keys(ratesObj).length)
       amount = getAmountBasedOnCategory(ratesObj, dest_cat, obj.weight, obj.docket_mode, obj.docket_discount);
-    valString += `,'${dest_cat}','${amount}'`;
+    valString += `,'${dest_cat}','${amount}','${req.user?.email || "unknown"}'`;
     query += `INTO ADMIN.DOCKET_DETAIL_TABLE (${keysString}) VALUES (${valString}) `;
     if (docketNumStr) docketNumStr += ", ";
     docketNumStr += `'${obj.docket_num}'`;
@@ -116,7 +116,7 @@ async function getCompanyNames(req, res) {
 async function getDockets(req, res) {
   const query = `SELECT
  Docket_Num,company_ID,company_name,Docket_date,amount,weight,destination,destination_category,docket_mode,docket_discount,
- docket_detail_table.added_on, docket_detail_table.updated_on
+ docket_detail_table.added_on, docket_detail_table.updated_on, docket_detail_table.added_by
 FROM
  docket_detail_table
 INNER JOIN company_data_table ON docket_detail_table.company_id=company_data_table.id`;
