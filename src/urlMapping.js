@@ -84,7 +84,7 @@ async function saveDocketData(req, res) {
     let amount = obj.amount;
     if (Object.keys(ratesObj).length)
       amount = getAmountBasedOnCategory(ratesObj, dest_cat, obj.weight, obj.docket_mode, obj.docket_discount);
-    valString += `,'${dest_cat}','${amount}','${req.user?.email || "unknown"}'`;
+    valString += `,'${dest_cat}','${amount}','${req.user?.user?.email || "unknown"}'`;
     query += `INTO ADMIN.DOCKET_DETAIL_TABLE (${keysString}) VALUES (${valString}) `;
     if (docketNumStr) docketNumStr += ", ";
     docketNumStr += `'${obj.docket_num}'`;
@@ -200,7 +200,7 @@ async function updateDocketData(req, res) {
       dest_cat,
       listToUpdate[0].weight,
       listToUpdate[0].docket_mode,
-      listToUpdate[0].docket_discount
+      listToUpdate[0].docket_discount,
     );
   query += `${updateString}, DESTINATION_CATEGORY = '${dest_cat}', AMOUNT = '${amount}'  WHERE docket_num = '${formData.docket_num}'`;
   const result = await executeDbQuery(query, res);
@@ -228,7 +228,7 @@ async function updateRateList(req, res) {
       listToUpdate.slice(fetchedListLen),
       formData.company_id,
       formData.company_name,
-      res
+      res,
     );
     if (!rateListResult) isError = true;
   }
