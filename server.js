@@ -4,7 +4,6 @@ const { intitalizeOracle, testQuery } = require("./src/dbConnection");
 const routes = require("./src/routes");
 const { sendJsonResp, handleErr } = require("./src/utils");
 const { authRquiredApis, isAuthorizedUser } = require("./src/authentication");
-const auth = require("basic-auth");
 var cors = require("cors");
 const { cronForDb, startDb } = require("./src/startDB");
 const app = express();
@@ -24,12 +23,11 @@ const corsOptions = {
   exposedHeaders: ["set-cookie"],
 };
 app.use(cors(corsOptions));
-app.use((req, res, next) => {
-  let user = auth(req);
-  if (authRquiredApis.includes(req.url)) {
-    if (user === undefined || !isAuthorizedUser(user)) {
+app.use(async (req, res, next) => {
+  if (authRquiredApis.includes(req.url.split("?")[0])) {
+    const token = req.headers["x-auth"];
+    if (token === undefined || !(await isAuthorizedUser(token))) {
       res.statusCode = 401;
-      res.setHeader("WWW-Authenticate", 'Basic realm="Node"');
       res.end("Unauthorized");
     } else {
       next();
