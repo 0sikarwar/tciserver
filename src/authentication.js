@@ -1,6 +1,20 @@
 const https = require("https");
 
-const authRquiredApis = ["/testdata"];
+const authRquiredApis = [
+  "/testdata",
+  "/getcontactqueries",
+  "/savenewpartydata",
+  "/savedocketdata",
+  "/getcompanynames",
+  "/getdockets",
+  "/getdataforinvoice",
+  "/getdatatoupadate",
+  "/updatedocketdata",
+  "/updateratelist",
+  "/getinvoicenum",
+  "/tableData",
+  "/executeDbQuery",
+];
 
 const isAuthorizedUser = (token) => {
   return new Promise((resolve, reject) => {
