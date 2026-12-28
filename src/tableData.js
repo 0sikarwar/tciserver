@@ -2,38 +2,137 @@ const OracleDB = require("oracledb");
 const { executeDbQuery } = require("./dbConnection");
 const { sendJsonResp, isMinChargeableWeightCol, parseNullablePositiveWeight } = require("./utils");
 
-// Function to read data from Oracle DB with pagination
-async function readDataWithPagination(res, params = {}, tableObj, page, pageSize) {
-  const { name: tableName, id, hiddenCols, freezedCols } = tableObj;
+const MAX_PAGE_SIZE = 500;
+const commonFreezedCol = ["UPDATED_ON", "ADDED_ON"];
+
+const numericExpr = (col) => `TO_NUMBER(${col} DEFAULT NULL ON CONVERSION ERROR)`;
+
+function normalizeColKey(key) {
+  const upper = String(key || "").trim().toUpperCase();
+  return upper === "COMPANYNAME" ? "COMPANY_NAME" : upper;
+}
+
+function parseFilters(rawFilters) {
+  if (!rawFilters) return { items: [], error: null };
+  if (Array.isArray(rawFilters)) return { items: rawFilters, error: null };
   try {
-    const whereClauses = [];
-    const options = {};
-    Object.keys(params).forEach((key) => {
-      if (params[key]) {
-        whereClauses.push(`${key} = :${key}`);
-        options[key] = params[key];
-      }
-    });
-    const whereClause = whereClauses.length ? "WHERE " + whereClauses.join(" AND ") : "";
+    const parsed = JSON.parse(rawFilters);
+    if (!Array.isArray(parsed)) {
+      return { items: [], error: "filters must be a JSON array" };
+    }
+    return { items: parsed, error: null };
+  } catch (err) {
+    return { items: [], error: "Invalid filters JSON" };
+  }
+}
+
+function buildSelectParts(tableObj, queryParams = {}) {
+  const alias = tableObj.alias || "t";
+  const selectClause = tableObj.joinCompany
+    ? `SELECT ${alias}.*, c.COMPANY_NAME`
+    : `SELECT ${alias}.*`;
+  const fromClause = tableObj.joinCompany
+    ? `FROM ${tableObj.name} ${alias} LEFT JOIN COMPANY_DATA_TABLE c ON ${alias}.COMPANY_ID = c.ID`
+    : `FROM ${tableObj.name} ${alias}`;
+
+  const options = {};
+  const whereClauses = [];
+  let bindIndex = 0;
+
+  if (queryParams.filters && tableObj.filterableCols) {
+    const { items, error } = parseFilters(queryParams.filters);
+    if (error) return { error };
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
+      const colKey = normalizeColKey(item.field);
+      const colExpr = tableObj.filterableCols[colKey];
+      if (!colExpr) continue;
+      if (item.value === undefined || item.value === null) continue;
+      const strVal = String(item.value).trim().toLowerCase();
+      if (!strVal) continue;
+      const bindName = `f_${bindIndex++}`;
+      options[bindName] = `%${strVal}%`;
+      whereClauses.push(`LOWER(TO_CHAR(${colExpr})) LIKE :${bindName}`);
+    }
+  }
+
+  const whereClause = whereClauses.length ? `WHERE ${whereClauses.join(" AND ")}` : "";
+
+  let orderByClause = "";
+  const sortFieldKey = normalizeColKey(queryParams.sortField);
+  const sortOrder = String(queryParams.sortOrder || "asc").toLowerCase() === "desc" ? "DESC" : "ASC";
+  const sortMeta = tableObj.sortableCols && tableObj.sortableCols[sortFieldKey];
+  if (sortMeta) {
+    const sortExpr =
+      sortMeta.type === "numericString" || sortMeta.type === "dateMs"
+        ? numericExpr(sortMeta.expr)
+        : sortMeta.type === "string"
+        ? `LOWER(${sortMeta.expr})`
+        : sortMeta.expr;
+    orderByClause = `ORDER BY ${sortExpr} ${sortOrder} NULLS LAST`;
+    const tieBreaker = `${alias}.${tableObj.id} DESC`;
+    if (sortMeta.expr !== `${alias}.${tableObj.id}`) {
+      orderByClause += `, ${tieBreaker}`;
+    }
+  } else if (tableObj.defaultOrderBy) {
+    orderByClause = `ORDER BY ${tableObj.defaultOrderBy}`;
+  }
+
+  return { selectClause, fromClause, whereClause, orderByClause, options };
+}
+
+// Function to read data from Oracle DB with filter, sort, and pagination
+async function readDataWithPagination(res, queryParams = {}, tableObj) {
+  const { id, hiddenCols, freezedCols, filterableCols } = tableObj;
+  try {
+    const parts = buildSelectParts(tableObj, queryParams);
+    if (parts.error) {
+      sendJsonResp(res, { status: "INVALID_FILTERS", msg: parts.error }, 400);
+      return;
+    }
+
+    const { selectClause, fromClause, whereClause, orderByClause, options } = parts;
+    const countOptions = { ...options };
 
     let query = `
-    SELECT *
-    FROM ${tableName}
-    ${whereClause}`;
+      ${selectClause}
+      ${fromClause}
+      ${whereClause}
+      ${orderByClause}
+    `;
 
-    if (pageSize) {
+    const hasPageSize = queryParams.pageSize !== undefined && queryParams.pageSize !== "";
+    if (hasPageSize) {
+      const parsedPageSize = parseInt(queryParams.pageSize, 10);
+      const parsedPage = parseInt(queryParams.page, 10);
+      if (!Number.isFinite(parsedPageSize) || parsedPageSize <= 0) {
+        sendJsonResp(res, { status: "INVALID_PAGINATION", msg: "pageSize must be a positive integer" }, 400);
+        return;
+      }
+      const pageSize = Math.min(parsedPageSize, MAX_PAGE_SIZE);
+      const page = Number.isFinite(parsedPage) && parsedPage >= 0 ? parsedPage : 0;
       query += " OFFSET :offset ROWS FETCH NEXT :pageSize ROWS ONLY";
-      const offset = (page - 1) * pageSize;
-      options.offset = offset;
+      options.offset = page * pageSize;
       options.pageSize = pageSize;
     }
 
-    const result = await executeDbQuery({ query, options, format: { outFormat: OracleDB.OUT_FORMAT_OBJECT } }, res);
-    const totalCountQuery = `SELECT COUNT(*) AS total_count FROM ${tableName}`;
-    const totalCountRes = await executeDbQuery(totalCountQuery, res);
-    if (result) {
-      return { rows: result.rows, totalCount: totalCountRes?.rows?.[0]?.[0], id, hiddenCols, freezedCols };
-    }
+    const totalCountQuery = `SELECT COUNT(*) AS total_count ${fromClause} ${whereClause}`;
+    const result = await executeDbQuery(
+      { query, options, format: { outFormat: OracleDB.OUT_FORMAT_OBJECT } },
+      res
+    );
+    if (!result) return;
+    const totalCountRes = await executeDbQuery({ query: totalCountQuery, options: countOptions }, res);
+    if (!totalCountRes) return;
+
+    return {
+      rows: result.rows,
+      totalCount: totalCountRes?.rows?.[0]?.[0] || 0,
+      id,
+      hiddenCols,
+      freezedCols,
+      filterableCols: filterableCols ? Object.keys(filterableCols) : [],
+    };
   } catch (err) {
     sendJsonResp(res, { status: "DB_ERROR", err }, 400);
     console.error("Error reading data:", err);
@@ -63,7 +162,7 @@ async function updateData(res, body, tableObj) {
     }
     if (!updateClauses.length) {
       console.error("No parameters provided to update");
-      sendJsonResp(res, { status: "DB_ERROR", err }, 400);
+      sendJsonResp(res, { status: "DB_ERROR", msg: "No parameters provided to update" }, 400);
       return;
     }
 
@@ -97,38 +196,115 @@ async function deleteData(res, body, tableObj) {
     console.error("Error updating data:", err);
   }
 }
-const commonFreezedCol = ["UPDATED_ON", "ADDED_ON"];
+
 const tableNameMap = {
   docketDetails: {
     name: "DOCKET_DETAIL_TABLE",
+    alias: "t",
+    joinCompany: true,
     id: "DOCKET_NUM",
     hiddenCols: [],
-    freezedCols: [...commonFreezedCol, "DOCKET_DATE"],
+    freezedCols: [...commonFreezedCol, "DOCKET_DATE", "COMPANY_NAME"],
     numFields: ["DOCKET_DISCOUNT", "COMPANY_ID"],
+    defaultOrderBy: `${numericExpr("t.DOCKET_DATE")} DESC NULLS LAST, t.DOCKET_NUM DESC`,
+    filterableCols: {
+      DOCKET_NUM: "t.DOCKET_NUM",
+      COMPANY_ID: "t.COMPANY_ID",
+      COMPANY_NAME: "c.COMPANY_NAME",
+    },
+    sortableCols: {
+      DOCKET_NUM: { expr: "t.DOCKET_NUM", type: "string" },
+      COMPANY_ID: { expr: "t.COMPANY_ID", type: "number" },
+      COMPANY_NAME: { expr: "c.COMPANY_NAME", type: "string" },
+      DESTINATION: { expr: "t.DESTINATION", type: "string" },
+      DOCKET_DATE: { expr: "t.DOCKET_DATE", type: "dateMs" },
+      AMOUNT: { expr: "t.AMOUNT", type: "numericString" },
+      WEIGHT: { expr: "t.WEIGHT", type: "numericString" },
+      DOCKET_MODE: { expr: "t.DOCKET_MODE", type: "string" },
+      DESTINATION_CATEGORY: { expr: "t.DESTINATION_CATEGORY", type: "string" },
+      DOCKET_DISCOUNT: { expr: "t.DOCKET_DISCOUNT", type: "number" },
+      UPDATED_ON: { expr: "t.UPDATED_ON", type: "string" },
+      ADDED_ON: { expr: "t.ADDED_ON", type: "string" },
+      ADDED_BY: { expr: "t.ADDED_BY", type: "string" },
+    },
   },
   companyData: {
     name: "COMPANY_DATA_TABLE",
+    alias: "t",
+    joinCompany: false,
     id: "ID",
     hiddenCols: [],
     freezedCols: [...commonFreezedCol],
     numFields: ["ID"],
+    defaultOrderBy: "t.ID DESC",
+    filterableCols: {
+      COMPANY_NAME: "t.COMPANY_NAME",
+      COMPANY_ADDRESS: "t.COMPANY_ADDRESS",
+      COMPANY_GST: "t.COMPANY_GST",
+    },
+    sortableCols: {
+      ID: { expr: "t.ID", type: "number" },
+      COMPANY_NAME: { expr: "t.COMPANY_NAME", type: "string" },
+      COMPANY_ADDRESS: { expr: "t.COMPANY_ADDRESS", type: "string" },
+      COMPANY_GST: { expr: "t.COMPANY_GST", type: "string" },
+      ADDED_ON: { expr: "t.ADDED_ON", type: "string" },
+      UPDATED_ON: { expr: "t.UPDATED_ON", type: "string" },
+    },
   },
   invoice: {
     name: "INVOICE_TABLE",
+    alias: "t",
+    joinCompany: true,
     id: "ID",
     hiddenCols: [],
-    freezedCols: [...commonFreezedCol],
+    freezedCols: [...commonFreezedCol, "COMPANY_NAME"],
     numFields: ["ID", "COMPANY_ID"],
+    defaultOrderBy: "t.ID DESC",
+    filterableCols: {
+      COMPANY_NAME: "c.COMPANY_NAME",
+      ID: "t.ID",
+    },
+    sortableCols: {
+      ID: { expr: "t.ID", type: "number" },
+      COMPANY_ID: { expr: "t.COMPANY_ID", type: "number" },
+      COMPANY_NAME: { expr: "c.COMPANY_NAME", type: "string" },
+      FOR_MONTH: { expr: "t.FOR_MONTH", type: "string" },
+      CREATED_ON: { expr: "t.CREATED_ON", type: "string" },
+    },
   },
   rateList: {
     name: "RATE_LIST_TABLE",
+    alias: "t",
+    joinCompany: true,
     id: "ID",
     hiddenCols: [],
-    freezedCols: [...commonFreezedCol],
+    freezedCols: [...commonFreezedCol, "COMPANY_NAME"],
     numFields: ["ID", "COMPANY_ID", "MIN_CHARGEABLE_WEIGHT_SUR", "MIN_CHARGEABLE_WEIGHT_AIR"],
+    defaultOrderBy: "t.ID DESC",
+    filterableCols: {
+      COMPANY_NAME: "c.COMPANY_NAME",
+      DESTINATION: "t.DESTINATION",
+    },
+    sortableCols: {
+      ID: { expr: "t.ID", type: "number" },
+      COMPANY_ID: { expr: "t.COMPANY_ID", type: "number" },
+      COMPANY_NAME: { expr: "c.COMPANY_NAME", type: "string" },
+      DESTINATION: { expr: "t.DESTINATION", type: "string" },
+      UPTO250GMS: { expr: "t.UPTO250GMS", type: "numericString" },
+      UPTO500GMS: { expr: "t.UPTO500GMS", type: "numericString" },
+      UPTO1KG: { expr: "t.UPTO1KG", type: "numericString" },
+      ABOVE1KGSUR: { expr: "t.ABOVE1KGSUR", type: "numericString" },
+      ABOVE1KGAIR: { expr: "t.ABOVE1KGAIR", type: "numericString" },
+      MIN_CHARGEABLE_WEIGHT_SUR: { expr: "t.MIN_CHARGEABLE_WEIGHT_SUR", type: "number" },
+      MIN_CHARGEABLE_WEIGHT_AIR: { expr: "t.MIN_CHARGEABLE_WEIGHT_AIR", type: "number" },
+      UPDATED_ON: { expr: "t.UPDATED_ON", type: "string" },
+      ADDED_ON: { expr: "t.ADDED_ON", type: "string" },
+    },
   },
   userTable: {
     name: "USER_TABLE",
+    alias: "t",
+    joinCompany: false,
     id: "ID",
     hiddenCols: [],
     freezedCols: [...commonFreezedCol],
@@ -140,16 +316,30 @@ async function handleTableData(req, res) {
   const { method, query, body } = req;
   if (method === "GET") {
     const tableObj = tableNameMap[query.type];
-    const result = await readDataWithPagination(res, {}, tableObj, query.page, query.pageSize);
-    sendJsonResp(res, result, 200);
+    if (!tableObj) {
+      sendJsonResp(res, { status: "INVALID_TABLE", msg: "Invalid table type" }, 400);
+      return;
+    }
+    const result = await readDataWithPagination(res, query, tableObj);
+    if (result) {
+      sendJsonResp(res, result, 200);
+    }
   } else if (method === "PUT") {
     const tableObj = tableNameMap[body.type];
+    if (!tableObj) {
+      sendJsonResp(res, { status: "INVALID_TABLE", msg: "Invalid table type" }, 400);
+      return;
+    }
     const result = await updateData(res, body, tableObj);
     if (result) {
       sendJsonResp(res, result, 200);
     }
   } else if (method === "DELETE") {
     const tableObj = tableNameMap[body.type];
+    if (!tableObj) {
+      sendJsonResp(res, { status: "INVALID_TABLE", msg: "Invalid table type" }, 400);
+      return;
+    }
     const result = await deleteData(res, body, tableObj);
     if (result) {
       sendJsonResp(res, result, 200);
@@ -178,4 +368,6 @@ async function handleExecuteDbQuery(req, res) {
 module.exports = {
   handleTableData,
   handleExecuteDbQuery,
+  buildSelectParts,
+  tableNameMap,
 };
