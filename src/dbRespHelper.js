@@ -64,9 +64,12 @@ async function insertInRateList(rateList, company_id, company_name, res) {
   return rateListResult;
 }
 
-async function handleGetInvoiceDataResp(docketQuery, docketResult, res, formData) {
-  const rateListQuery = `select * from RATE_LIST_TABLE WHERE COMPANY_ID=${formData.company_id}`;
-  const rateListResult = await executeDbQuery(rateListQuery, res);
+async function handleGetInvoiceDataResp(docketQuery, docketResult, res, formData, existingInvoiceRow = null) {
+  const rateListQuery = `select * from RATE_LIST_TABLE WHERE COMPANY_ID=:company_id`;
+  const rateListResult = await executeDbQuery(
+    { query: rateListQuery, options: { company_id: Number(formData.company_id) } },
+    res
+  );
   if (rateListResult) {
     const docketList = convertDbDataToJson(docketResult);
     const ratesList = convertDbDataToJson(rateListResult);
@@ -85,26 +88,55 @@ async function handleGetInvoiceDataResp(docketQuery, docketResult, res, formData
       obj.weight = Number(obj.weight).toFixed(3) + " Kg";
       return obj;
     });
+    const orgKey = formData.org_key || "the_cyberintel";
     const data = {
       status: "SUCCESS",
       desc: "",
       docketList: updatedList,
       totalAmount: `₹ ${totalAmount}`,
       ...formData,
+      org_key: orgKey,
       invoice_number: "",
+      invoice_no: "",
+      year_key: "",
     };
-    const selectInvoiceQuery = `Select id, created_on from INVOICE_TABLE where COMPANY_ID=${formData.company_id} AND  FOR_MONTH='${formData.from_month} - ${formData.to_month}'`;
-    const selectResult = await executeDbQuery(selectInvoiceQuery, res);
-    if (selectResult) {
-      const selectedInvoice = convertDbDataToJson(selectResult);
-      if (selectedInvoice.length) {
-        const invoiceDate = new Date(selectedInvoice[0].created_on.split(", ").splice(0, 3).join(", "));
-        data.invoice_number = selectedInvoice[0].id;
+
+    let selectedInvoice = existingInvoiceRow ? [existingInvoiceRow] : null;
+    if (!selectedInvoice) {
+      const selectInvoiceQuery = `Select id, created_on, org_key, year_key, invoice_seq_num, invoice_no
+        from INVOICE_TABLE
+        where COMPANY_ID = :company_id
+          AND FOR_MONTH = :for_month
+          AND NVL(ORG_KEY, 'the_cyberintel') = :org_key`;
+      const selectResult = await executeDbQuery(
+        {
+          query: selectInvoiceQuery,
+          options: {
+            company_id: Number(formData.company_id),
+            for_month: `${formData.from_month} - ${formData.to_month}`,
+            org_key: orgKey,
+          },
+        },
+        res
+      );
+      if (!selectResult) return;
+      selectedInvoice = convertDbDataToJson(selectResult);
+    }
+
+    if (selectedInvoice.length) {
+      const inv = selectedInvoice[0];
+      const rawCreatedOn = inv.created_on && inv.created_on !== "-" ? String(inv.created_on) : "";
+      const invoiceDate = rawCreatedOn ? new Date(rawCreatedOn.split(", ").splice(0, 3).join(", ")) : null;
+      data.invoice_number = inv.invoice_seq_num ?? inv.id;
+      data.invoice_no = inv.invoice_no || "";
+      data.org_key = inv.org_key || orgKey;
+      data.year_key = inv.year_key || "";
+      if (invoiceDate && !Number.isNaN(invoiceDate.getTime())) {
         data.invoice_date = invoiceDate.toDateString();
         data.due_date = new Date(invoiceDate.getTime() + 10 * 24 * 60 * 60 * 1000).toDateString();
       }
-      sendJsonResp(res, data, 200);
     }
+    sendJsonResp(res, data, 200);
   }
 }
 async function updateAmountInDocket(companyDetails, extraFormFields, ratesList, res) {

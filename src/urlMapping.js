@@ -127,17 +127,76 @@ INNER JOIN company_data_table ON docket_detail_table.company_id=company_data_tab
   result && handleSelectQueryResp(query, result, res);
 }
 
+const DEFAULT_ORG_KEY = "the_cyberintel";
+
+function normalizeOrgKey(rawOrgKey) {
+  const key = String(rawOrgKey || "").trim();
+  return key || DEFAULT_ORG_KEY;
+}
+
+function normalizeYearKey(rawYearKey) {
+  const trimmed = String(rawYearKey || "").trim();
+  if (/^\d{4}$/.test(trimmed)) return trimmed.slice(2);
+  if (/^\d{2}$/.test(trimmed)) return trimmed;
+  return new Date().getFullYear().toString().slice(2);
+}
+
+function formatInvoiceNo(prefix, yearKey, seqNum) {
+  return `${prefix}${yearKey}${String(seqNum).padStart(4, "0")}`;
+}
+
 async function getDataForInvoice(req, res) {
   const queryParam = req.query;
-  const formData = queryParam.formData;
+  const formData = { ...(queryParam.formData || {}) };
+  const orgKey = normalizeOrgKey(formData.org_key);
+  formData.org_key = orgKey;
+  let existingInvoiceRow = null;
+
   if (queryParam.isInvoiceNumber === "true") {
-    const invoiceQuery = `select * from INVOICE_TABLE where id = ${formData.invoice_num}`;
-    const invoiceResult = await executeDbQuery(invoiceQuery, res);
+    const rawInvoiceNum = String(formData.invoice_num || "").trim();
+    if (!rawInvoiceNum) {
+      handleErr({ msg: "Invoice number is required." }, res, 400);
+      return;
+    }
+
+    let invoiceQuery;
+    let invoiceBinds;
+    if (/^\d+$/.test(rawInvoiceNum)) {
+      const seqNum = Number(rawInvoiceNum);
+      if (formData.year_key) {
+        const yearKey = normalizeYearKey(formData.year_key);
+        invoiceQuery = `select * from INVOICE_TABLE
+          where NVL(ORG_KEY, 'the_cyberintel') = :org_key
+            and YEAR_KEY = :year_key
+            and NVL(INVOICE_SEQ_NUM, ID) = :seq_num`;
+        invoiceBinds = { org_key: orgKey, year_key: yearKey, seq_num: seqNum };
+      } else {
+        invoiceQuery = `select * from INVOICE_TABLE
+          where NVL(ORG_KEY, 'the_cyberintel') = :org_key
+            and NVL(INVOICE_SEQ_NUM, ID) = :seq_num
+          order by YEAR_KEY desc nulls last, ID desc`;
+        invoiceBinds = { org_key: orgKey, seq_num: seqNum };
+      }
+    } else {
+      invoiceQuery = `select * from INVOICE_TABLE
+        where NVL(ORG_KEY, 'the_cyberintel') = :org_key
+          and UPPER(INVOICE_NO) = :invoice_no`;
+      invoiceBinds = { org_key: orgKey, invoice_no: rawInvoiceNum.toUpperCase() };
+    }
+
+    const invoiceResult = await executeDbQuery({ query: invoiceQuery, options: invoiceBinds }, res);
+    if (!invoiceResult) return;
     const jsonInvoiceRes = convertDbDataToJson(invoiceResult);
-    const [fromDate, toDate] = jsonInvoiceRes[0].for_month.split(" - ");
+    if (!jsonInvoiceRes.length) {
+      handleErr({ msg: "Invoice not found for selected org and year." }, res, 404);
+      return;
+    }
+    existingInvoiceRow = jsonInvoiceRes[0];
+    const [fromDate, toDate] = existingInvoiceRow.for_month.split(" - ");
     formData.from_month = fromDate;
     formData.to_month = toDate;
-    formData.company_id = jsonInvoiceRes[0].company_id;
+    formData.company_id = existingInvoiceRow.company_id;
+    formData.org_key = existingInvoiceRow.org_key || orgKey;
   }
 
   const startDate = new Date(new Date(formData.from_month).setHours(0, 0, 0, 0));
@@ -145,16 +204,31 @@ async function getDataForInvoice(req, res) {
   const endDate =
     formData.to_month.split("-").length === 3 ? temp : new Date(temp.getFullYear(), temp.getMonth() + 1, 0);
   const query = `select Docket_Num,Docket_date,amount,weight,destination,destination_category,docket_mode,docket_discount from DOCKET_DETAIL_TABLE WHERE
-    (docket_date BETWEEN
-      '${startDate.getTime()}' AND '${endDate.getTime()}' )
-      AND (COMPANY_ID=${formData.company_id}) ORDER BY docket_date`;
-  const result = await executeDbQuery(query, res);
+    (docket_date BETWEEN :start_ts AND :end_ts)
+      AND (COMPANY_ID = :company_id) ORDER BY docket_date`;
+  const result = await executeDbQuery(
+    {
+      query,
+      options: {
+        start_ts: String(startDate.getTime()),
+        end_ts: String(endDate.getTime()),
+        company_id: Number(formData.company_id),
+      },
+    },
+    res
+  );
   result &&
-    handleGetInvoiceDataResp(query, result, res, {
-      ...formData,
-      from: startDate.toDateString(),
-      to: endDate.toDateString(),
-    });
+    handleGetInvoiceDataResp(
+      query,
+      result,
+      res,
+      {
+        ...formData,
+        from: startDate.toDateString(),
+        to: endDate.toDateString(),
+      },
+      existingInvoiceRow
+    );
 }
 
 async function getDataToUpadate(req, res) {
@@ -276,15 +350,207 @@ async function updateRateList(req, res) {
   !isError && handleInsertQueryResp("MULTIPLE INSERT IN RATE TABEL", {}, res);
 }
 
+async function getNextOrgYearCounter(connection, orgKey, yearKey) {
+  const updateResult = await connection.execute(
+    `UPDATE ADMIN.INVOICE_COUNTERS
+       SET LAST_NUM = LAST_NUM + 1
+     WHERE ORG_KEY = :org_key AND YEAR_KEY = :year_key
+     RETURNING PREFIX, LAST_NUM INTO :prefix, :next_num`,
+    {
+      org_key: orgKey,
+      year_key: yearKey,
+      prefix: { type: oracledb.STRING, maxSize: 20, dir: oracledb.BIND_OUT },
+      next_num: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
+    },
+    { autoCommit: false }
+  );
+
+  if (updateResult.rowsAffected > 0) {
+    return {
+      prefix: updateResult.outBinds.prefix[0],
+      seqNum: updateResult.outBinds.next_num[0],
+    };
+  }
+
+  // Auto-initialize the counter row for a new calendar year using the org's configured prefix.
+  const prefixLookup = await connection.execute(
+    `SELECT PREFIX FROM ADMIN.INVOICE_COUNTERS
+      WHERE ORG_KEY = :org_key
+      ORDER BY YEAR_KEY DESC
+      FETCH FIRST 1 ROWS ONLY`,
+    { org_key: orgKey },
+    { autoCommit: false }
+  );
+
+  const prefix = prefixLookup.rows?.length && prefixLookup.rows[0][0] ? prefixLookup.rows[0][0] : null;
+
+  if (!prefix) {
+    const err = new Error(`Unknown billing org: ${orgKey}`);
+    err.statusCode = 400;
+    throw err;
+  }
+
+  try {
+    await connection.execute(
+      `INSERT INTO ADMIN.INVOICE_COUNTERS (ORG_KEY, PREFIX, YEAR_KEY, LAST_NUM)
+       VALUES (:org_key, :prefix, :year_key, 1)`,
+      { org_key: orgKey, prefix, year_key: yearKey },
+      { autoCommit: false }
+    );
+    return { prefix, seqNum: 1 };
+  } catch (err) {
+    // Another request inserted the same (ORG_KEY, YEAR_KEY) row concurrently — retry UPDATE.
+    if (err && err.errorNum === 1) {
+      const retryResult = await connection.execute(
+        `UPDATE ADMIN.INVOICE_COUNTERS
+           SET LAST_NUM = LAST_NUM + 1
+         WHERE ORG_KEY = :org_key AND YEAR_KEY = :year_key
+         RETURNING PREFIX, LAST_NUM INTO :prefix, :next_num`,
+        {
+          org_key: orgKey,
+          year_key: yearKey,
+          prefix: { type: oracledb.STRING, maxSize: 20, dir: oracledb.BIND_OUT },
+          next_num: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT },
+        },
+        { autoCommit: false }
+      );
+      return {
+        prefix: retryResult.outBinds.prefix[0],
+        seqNum: retryResult.outBinds.next_num[0],
+      };
+    }
+    throw err;
+  }
+}
+
+async function getInvoiceOrgs(req, res) {
+  const query = `SELECT c.ORG_KEY, c.PREFIX
+    FROM ADMIN.INVOICE_COUNTERS c
+    WHERE c.YEAR_KEY = (
+      SELECT MAX(c2.YEAR_KEY)
+      FROM ADMIN.INVOICE_COUNTERS c2
+      WHERE c2.ORG_KEY = c.ORG_KEY
+    )
+    ORDER BY c.ORG_KEY`;
+  const result = await executeDbQuery(query, res);
+  result && handleSelectQueryResp(query, result, res);
+}
+
 async function getInvoiceNum(req, res) {
   const queryParam = req.query;
-  const insertInvoiceQuery = `INSERT INTO INVOICE_TABLE (ID, COMPANY_ID, FOR_MONTH) 
-        VALUES ((select count(id)+1 from invoice_table), ${queryParam.company_id}, '${queryParam.from_month} - ${queryParam.to_month}') returning id INTO :invoice_number`;
-  const options = { invoice_number: { type: oracledb.NUMBER, dir: oracledb.BIND_OUT } };
-  const insertResult = await executeDbQuery({ query: insertInvoiceQuery, options }, res);
-  if (insertResult) {
-    data = { invoice_number: insertResult.outBinds.invoice_number[0] };
-    sendJsonResp(res, data, 200);
+  const companyId = Number(queryParam.company_id);
+  const forMonth = `${queryParam.from_month} - ${queryParam.to_month}`;
+  const orgKey = normalizeOrgKey(queryParam.org_key);
+  const yearKey = new Date().getFullYear().toString().slice(2);
+
+  if (!Number.isInteger(companyId) || companyId <= 0 || !queryParam.from_month || !queryParam.to_month) {
+    handleErr({ msg: "company_id, from_month and to_month are required." }, res, 400);
+    return;
+  }
+
+  let connection;
+  try {
+    connection = await oracledb.getConnection("adminPool");
+
+    // Return existing invoice for the same (company, period, org) without consuming a new sequence number.
+    const existingResult = await connection.execute(
+      `SELECT id, created_on, org_key, year_key, invoice_seq_num, invoice_no
+         FROM ADMIN.INVOICE_TABLE
+        WHERE COMPANY_ID = :company_id
+          AND FOR_MONTH = :for_month
+          AND NVL(ORG_KEY, 'the_cyberintel') = :org_key`,
+      { company_id: companyId, for_month: forMonth, org_key: orgKey },
+      { autoCommit: false }
+    );
+    const existingRows = convertDbDataToJson(existingResult) || [];
+    if (existingRows.length) {
+      const inv = existingRows[0];
+      const rawCreatedOn = inv.created_on && inv.created_on !== "-" ? String(inv.created_on) : "";
+      const invoiceDate = rawCreatedOn ? new Date(rawCreatedOn.split(", ").splice(0, 3).join(", ")) : null;
+      await connection.commit();
+      sendJsonResp(
+        res,
+        {
+          invoice_number: inv.invoice_seq_num ?? inv.id,
+          invoice_no: inv.invoice_no || "",
+          org_key: inv.org_key || orgKey,
+          year_key: inv.year_key || yearKey,
+          ...(invoiceDate && !Number.isNaN(invoiceDate.getTime())
+            ? {
+                invoice_date: invoiceDate.toDateString(),
+                due_date: new Date(invoiceDate.getTime() + 10 * 24 * 60 * 60 * 1000).toDateString(),
+              }
+            : {}),
+        },
+        200
+      );
+      return;
+    }
+
+    const { prefix, seqNum } = await getNextOrgYearCounter(connection, orgKey, yearKey);
+    const invoiceNo = formatInvoiceNo(prefix, yearKey, seqNum);
+
+    const insertResult = await connection.execute(
+      `INSERT INTO ADMIN.INVOICE_TABLE (ID, COMPANY_ID, FOR_MONTH, ORG_KEY, YEAR_KEY, INVOICE_SEQ_NUM, INVOICE_NO)
+       VALUES (ADMIN.INVOICE_ID_SEQ.NEXTVAL, :company_id, :for_month, :org_key, :year_key, :invoice_seq_num, :invoice_no)
+       RETURNING created_on INTO :created_on`,
+      {
+        company_id: companyId,
+        for_month: forMonth,
+        org_key: orgKey,
+        year_key: yearKey,
+        invoice_seq_num: seqNum,
+        invoice_no: invoiceNo,
+        created_on: { type: oracledb.STRING, maxSize: 40, dir: oracledb.BIND_OUT },
+      },
+      { autoCommit: false }
+    );
+
+    await connection.commit();
+
+    const rawCreatedOn = insertResult.outBinds?.created_on?.[0];
+    const parsedCreatedOn =
+      rawCreatedOn && rawCreatedOn !== "-" ? new Date(String(rawCreatedOn).split(", ").splice(0, 3).join(", ")) : null;
+    const invoiceDate = parsedCreatedOn && !Number.isNaN(parsedCreatedOn.getTime()) ? parsedCreatedOn : new Date();
+
+    sendJsonResp(
+      res,
+      {
+        invoice_number: seqNum,
+        invoice_no: invoiceNo,
+        prefix,
+        org_key: orgKey,
+        year_key: yearKey,
+        invoice_date: invoiceDate.toDateString(),
+        due_date: new Date(invoiceDate.getTime() + 10 * 24 * 60 * 60 * 1000).toDateString(),
+      },
+      200
+    );
+  } catch (err) {
+    if (connection) {
+      try {
+        await connection.rollback();
+      } catch (rollbackErr) {
+        console.error("INVOICE_ROLLBACK_ERROR", rollbackErr);
+      }
+    }
+    const status = err.statusCode || (err.errorNum === 1 ? 200 : 500);
+    const msg =
+      err.statusCode === 400
+        ? err.message
+        : err.errorNum === 1
+        ? "Cannot insert Duplicate Entry"
+        : "Something went wrong";
+    console.error("GET_INVOICE_NUM_ERROR", err);
+    sendJsonResp(res, { status: err.statusCode ? "ERROR" : "DB_ERROR", desc: msg, err: { msg } }, status);
+  } finally {
+    if (connection) {
+      try {
+        await connection.release();
+      } catch (releaseErr) {
+        console.error("INVOICE_CONN_RELEASE_ERROR", releaseErr);
+      }
+    }
   }
 }
 
@@ -362,6 +628,7 @@ module.exports = {
   getDataToUpadate,
   updateDocketData,
   updateRateList,
+  getInvoiceOrgs,
   getInvoiceNum,
   signinUser,
   registerUser,

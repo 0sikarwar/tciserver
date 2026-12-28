@@ -11,6 +11,7 @@ const authRquiredApis = [
   "/getdatatoupadate",
   "/updatedocketdata",
   "/updateratelist",
+  "/invoiceorgs",
   "/getinvoicenum",
   "/tableData",
   "/executeDbQuery",
