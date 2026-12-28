@@ -26,11 +26,39 @@ function parseFilters(rawFilters) {
   }
 }
 
+function buildIdWhereClause(tableObj, rawId) {
+  if (Array.isArray(tableObj.idCols) && tableObj.idCols.length === 2) {
+    const idStr = String(rawId ?? "");
+    const sepIdx = idStr.lastIndexOf("::");
+    if (sepIdx === -1) {
+      return { error: "Invalid composite row id" };
+    }
+    const [col1, col2] = tableObj.idCols;
+    const val1 = idStr.slice(0, sepIdx);
+    const val2 = idStr.slice(sepIdx + 2);
+    if (!val1 || !val2) {
+      return { error: "Invalid composite row id" };
+    }
+    return {
+      where: `${col1} = :pk_0 AND ${col2} = :pk_1`,
+      binds: { pk_0: val1, pk_1: val2 },
+    };
+  }
+  return {
+    where: `${tableObj.id} = :id`,
+    binds: { id: rawId },
+  };
+}
+
 function buildSelectParts(tableObj, queryParams = {}) {
   const alias = tableObj.alias || "t";
+  const hasCompositeId = Array.isArray(tableObj.idCols) && tableObj.idCols.length === 2;
+  const rowIdSelect = hasCompositeId
+    ? `${alias}.${tableObj.idCols[0]} || '::' || ${alias}.${tableObj.idCols[1]} AS ${tableObj.id}, `
+    : "";
   const selectClause = tableObj.joinCompany
-    ? `SELECT ${alias}.*, c.COMPANY_NAME`
-    : `SELECT ${alias}.*`;
+    ? `SELECT ${rowIdSelect}${alias}.*, c.COMPANY_NAME`
+    : `SELECT ${rowIdSelect}${alias}.*`;
   const fromClause = tableObj.joinCompany
     ? `FROM ${tableObj.name} ${alias} LEFT JOIN COMPANY_DATA_TABLE c ON ${alias}.COMPANY_ID = c.ID`
     : `FROM ${tableObj.name} ${alias}`;
@@ -70,9 +98,19 @@ function buildSelectParts(tableObj, queryParams = {}) {
         ? `LOWER(${sortMeta.expr})`
         : sortMeta.expr;
     orderByClause = `ORDER BY ${sortExpr} ${sortOrder} NULLS LAST`;
-    const tieBreaker = `${alias}.${tableObj.id} DESC`;
-    if (sortMeta.expr !== `${alias}.${tableObj.id}`) {
-      orderByClause += `, ${tieBreaker}`;
+    if (hasCompositeId) {
+      const tieBreakers = tableObj.idCols
+        .map((col) => `${alias}.${col}`)
+        .filter((expr) => expr !== sortMeta.expr)
+        .map((expr) => `${expr} DESC`);
+      if (tieBreakers.length) {
+        orderByClause += `, ${tieBreakers.join(", ")}`;
+      }
+    } else {
+      const tieBreaker = `${alias}.${tableObj.id} DESC`;
+      if (sortMeta.expr !== `${alias}.${tableObj.id}`) {
+        orderByClause += `, ${tieBreaker}`;
+      }
     }
   } else if (tableObj.defaultOrderBy) {
     orderByClause = `ORDER BY ${tableObj.defaultOrderBy}`;
@@ -141,12 +179,22 @@ async function readDataWithPagination(res, queryParams = {}, tableObj) {
 
 // Function to update Oracle DB based on dynamic params
 async function updateData(res, body, tableObj) {
-  const { name: tableName, id: idColName, numFields } = tableObj;
+  const { name: tableName, id: idColName, numFields, freezedCols = [] } = tableObj;
   try {
+    const idWhere = buildIdWhereClause(tableObj, body.id);
+    if (idWhere.error) {
+      sendJsonResp(res, { status: "INVALID_ID", msg: idWhere.error }, 400);
+      return;
+    }
+
     const updateClauses = [];
-    const options = {};
-    const params = body.updateData;
+    const options = { ...idWhere.binds };
+    const params = body.updateData || {};
     for (const key of Object.keys(params)) {
+      const upperKey = key.toUpperCase();
+      if (upperKey === String(idColName).toUpperCase() || freezedCols.includes(upperKey)) {
+        continue;
+      }
       if (isMinChargeableWeightCol(key)) {
         const parsedWeight = parseNullablePositiveWeight(params[key]);
         if (Number.isNaN(parsedWeight)) {
@@ -155,9 +203,26 @@ async function updateData(res, body, tableObj) {
         }
         updateClauses.push(`${key} = :${key}`);
         options[key] = parsedWeight;
-      } else if (params[key]) {
+      } else if (
+        params[key] !== undefined &&
+        params[key] !== null &&
+        (typeof params[key] !== "string" || params[key].trim() !== "")
+      ) {
         updateClauses.push(`${key} = :${key}`);
-        options[key] = numFields.includes(key.toUpperCase()) ? parseInt(params[key]) : params[key];
+        if (numFields.includes(upperKey)) {
+          if (upperKey === "LAST_NUM") {
+            const parsedNum = Number(String(params[key]).trim());
+            if (!Number.isInteger(parsedNum) || parsedNum < 0) {
+              sendJsonResp(res, { status: "FAILURE", msg: "LAST_NUM must be a non-negative integer" }, 400);
+              return;
+            }
+            options[key] = parsedNum;
+          } else {
+            options[key] = parseInt(params[key], 10);
+          }
+        } else {
+          options[key] = params[key];
+        }
       }
     }
     if (!updateClauses.length) {
@@ -169,9 +234,8 @@ async function updateData(res, body, tableObj) {
     const query = `
       UPDATE ${tableName}
       SET ${updateClauses.join(", ")}
-      WHERE ${idColName} = :id
+      WHERE ${idWhere.where}
     `;
-    options.id = body.id;
 
     const result = await executeDbQuery({ query, options }, res);
     return result?.rowsAffected;
@@ -182,12 +246,17 @@ async function updateData(res, body, tableObj) {
 }
 
 async function deleteData(res, body, tableObj) {
-  const { name: tableName, id: idColName } = tableObj;
-  const options = { id: body.id };
+  const { name: tableName } = tableObj;
+  const idWhere = buildIdWhereClause(tableObj, body.id);
+  if (idWhere.error) {
+    sendJsonResp(res, { status: "INVALID_ID", msg: idWhere.error }, 400);
+    return;
+  }
+  const options = { ...idWhere.binds };
   try {
     const query = `
       DELETE FROM ${tableName}
-      WHERE ${idColName} = :id
+      WHERE ${idWhere.where}
     `;
     const result = await executeDbQuery({ query, options }, res);
     return result?.rowsAffected;
@@ -274,6 +343,28 @@ const tableNameMap = {
       INVOICE_NO: { expr: "t.INVOICE_NO", type: "string" },
       FOR_MONTH: { expr: "t.FOR_MONTH", type: "string" },
       CREATED_ON: { expr: "t.CREATED_ON", type: "string" },
+    },
+  },
+  invoiceCounters: {
+    name: "INVOICE_COUNTERS",
+    alias: "t",
+    joinCompany: false,
+    id: "ROW_ID",
+    idCols: ["ORG_KEY", "YEAR_KEY"],
+    hiddenCols: ["ROW_ID"],
+    freezedCols: ["ORG_KEY", "YEAR_KEY"],
+    numFields: ["LAST_NUM"],
+    defaultOrderBy: "t.ORG_KEY ASC, t.YEAR_KEY DESC",
+    filterableCols: {
+      ORG_KEY: "t.ORG_KEY",
+      PREFIX: "t.PREFIX",
+      YEAR_KEY: "t.YEAR_KEY",
+    },
+    sortableCols: {
+      ORG_KEY: { expr: "t.ORG_KEY", type: "string" },
+      PREFIX: { expr: "t.PREFIX", type: "string" },
+      YEAR_KEY: { expr: "t.YEAR_KEY", type: "string" },
+      LAST_NUM: { expr: "t.LAST_NUM", type: "number" },
     },
   },
   rateList: {
