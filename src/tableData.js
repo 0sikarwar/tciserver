@@ -1,6 +1,6 @@
 const OracleDB = require("oracledb");
 const { executeDbQuery } = require("./dbConnection");
-const { sendJsonResp } = require("./utils");
+const { sendJsonResp, isMinChargeableWeightCol, parseNullablePositiveWeight } = require("./utils");
 
 // Function to read data from Oracle DB with pagination
 async function readDataWithPagination(res, params = {}, tableObj, page, pageSize) {
@@ -47,12 +47,20 @@ async function updateData(res, body, tableObj) {
     const updateClauses = [];
     const options = {};
     const params = body.updateData;
-    Object.keys(params).forEach((key) => {
-      if (params[key]) {
+    for (const key of Object.keys(params)) {
+      if (isMinChargeableWeightCol(key)) {
+        const parsedWeight = parseNullablePositiveWeight(params[key]);
+        if (Number.isNaN(parsedWeight)) {
+          sendJsonResp(res, { status: "FAILURE", msg: `Invalid ${key} value: must be a positive number or empty` }, 206);
+          return;
+        }
+        updateClauses.push(`${key} = :${key}`);
+        options[key] = parsedWeight;
+      } else if (params[key]) {
         updateClauses.push(`${key} = :${key}`);
         options[key] = numFields.includes(key.toUpperCase()) ? parseInt(params[key]) : params[key];
       }
-    });
+    }
     if (!updateClauses.length) {
       console.error("No parameters provided to update");
       sendJsonResp(res, { status: "DB_ERROR", err }, 400);
@@ -117,7 +125,7 @@ const tableNameMap = {
     id: "ID",
     hiddenCols: [],
     freezedCols: [...commonFreezedCol],
-    numFields: ["ID", "COMPANY_ID"],
+    numFields: ["ID", "COMPANY_ID", "MIN_CHARGEABLE_WEIGHT_SUR", "MIN_CHARGEABLE_WEIGHT_AIR"],
   },
   userTable: {
     name: "USER_TABLE",

@@ -46,26 +46,59 @@ function getDestinationCategory(destination) {
   return category;
 }
 
+const MIN_CHARGEABLE_WEIGHT_COLS = ["min_chargeable_weight_sur", "min_chargeable_weight_air"];
+
+function isMinChargeableWeightCol(key) {
+  return MIN_CHARGEABLE_WEIGHT_COLS.includes(String(key).toLowerCase());
+}
+
+function getDefaultMinChargeableWeight(cat, mode) {
+  return cat === "HR, PB and HP" || mode === "Air" ? 3 : 5;
+}
+
+function parseNullablePositiveWeight(val) {
+  if (val === null || val === undefined || (typeof val === "string" && val.trim() === "")) {
+    return null;
+  }
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) {
+    return NaN;
+  }
+  return num;
+}
+
 function getAmountBasedOnCategory(ratesObj, cat, weight, mode, discount) {
   let amount = null;
   if (!ratesObj[cat]) {
     amount = "NA";
   } else {
+    const rateEntry = ratesObj[cat];
     if (weight <= 0.25) {
-      amount = ratesObj[cat].upto250gms || ratesObj[cat].upto250Gms;
+      amount = rateEntry.upto250gms || rateEntry.upto250Gms;
     } else if (weight <= 0.5) {
-      amount = ratesObj[cat].upto500gms || ratesObj[cat].upto500Gms;
+      amount = rateEntry.upto500gms || rateEntry.upto500Gms;
     } else if (weight <= 1) {
-      amount = ratesObj[cat].upto1kg || ratesObj[cat].upto1Kg;
+      amount = rateEntry.upto1kg || rateEntry.upto1Kg;
     } else {
-      const mutilplier = cat === "HR, PB and HP" || mode === "Air" ? 3 : 5;
-      let tempRate = ratesObj[cat].above1kgsur || ratesObj[cat].above1kgSur;
-      if (mode === "Air" && Number(ratesObj[cat].above1kgair || ratesObj[cat].above1KgAir)) {
-        tempRate = ratesObj[cat].above1kgair || ratesObj[cat].above1KgAir;
+      const defaultMultiplier = getDefaultMinChargeableWeight(cat, mode);
+      const rawMinWeight =
+        mode === "Air"
+          ? rateEntry.min_chargeable_weight_air !== undefined
+            ? rateEntry.min_chargeable_weight_air
+            : rateEntry.MIN_CHARGEABLE_WEIGHT_AIR
+          : rateEntry.min_chargeable_weight_sur !== undefined
+          ? rateEntry.min_chargeable_weight_sur
+          : rateEntry.MIN_CHARGEABLE_WEIGHT_SUR;
+      const parsedMinWeight = Number(rawMinWeight);
+      const multiplier =
+        Number.isFinite(parsedMinWeight) && parsedMinWeight > 0 ? parsedMinWeight : defaultMultiplier;
+      let tempRate = rateEntry.above1kgsur || rateEntry.above1kgSur;
+      if (mode === "Air" && Number(rateEntry.above1kgair || rateEntry.above1KgAir)) {
+        tempRate = rateEntry.above1kgair || rateEntry.above1KgAir;
       }
       tempRate -= discount || 0;
-      if (weight <= mutilplier) {
-        amount = Number(tempRate) * mutilplier;
+      if (weight <= multiplier) {
+        amount = Number(tempRate) * multiplier;
       } else {
         amount = Number(tempRate) * Math.ceil(weight);
       }
@@ -114,6 +147,9 @@ module.exports = {
   getDestinationCategory,
   getTimestamp,
   getAmountBasedOnCategory,
+  getDefaultMinChargeableWeight,
+  isMinChargeableWeightCol,
+  parseNullablePositiveWeight,
   cipher,
   decipher,
 };

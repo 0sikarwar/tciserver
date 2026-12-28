@@ -10,7 +10,17 @@ const columns = {
     "destination_category",
     "docket_discount",
   ],
-  rateList: ["company_id", "destination", "upto250gms", "upto500gms", "upto1kg", "above1kgsur", "above1kgair"],
+  rateList: [
+    "company_id",
+    "destination",
+    "upto250gms",
+    "upto500gms",
+    "upto1kg",
+    "above1kgsur",
+    "above1kgair",
+    "min_chargeable_weight_sur",
+    "min_chargeable_weight_air",
+  ],
 };
 
 const getKeysString = (type, obj) => {

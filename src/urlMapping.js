@@ -6,6 +6,9 @@ const {
   getTimestamp,
   convertDbDataToJson,
   getAmountBasedOnCategory,
+  getDefaultMinChargeableWeight,
+  isMinChargeableWeightCol,
+  parseNullablePositiveWeight,
   cipher,
   decipher,
 } = require("./utils");
@@ -165,6 +168,15 @@ async function getDataToUpadate(req, res) {
     const companyQuery = `select * from COMPANY_DATA_TABLE where id = ${queryParam.company_id}`;
     companyDetails = await executeDbQuery(companyQuery, res);
     companyDetails = convertDbDataToJson(companyDetails);
+    if (result) {
+      const list = convertDbDataToJson(result).map((item) => ({
+        ...item,
+        default_min_chargeable_weight_sur: getDefaultMinChargeableWeight(item.destination, "Surface"),
+        default_min_chargeable_weight_air: getDefaultMinChargeableWeight(item.destination, "Air"),
+      }));
+      sendJsonResp(res, { status: "SUCCESS", desc: "", list, companyDetails }, 200);
+    }
+    return;
   }
   result && handleSelectQueryResp(query, result, res, { companyDetails });
 }
@@ -214,11 +226,21 @@ async function updateRateList(req, res) {
   for (let obj of listToUpdate.slice(0, fetchedListLen)) {
     let query = "UPDATE RATE_LIST_TABLE SET ";
     let updateString = "";
-    Object.entries(obj).forEach(([key, val]) => {
-      if (key === "destination") dest_cat = getDestinationCategory(val);
+    for (const [key, val] of Object.entries(obj)) {
+      if (!tableColumns.rateList.includes(key.toLowerCase())) continue;
       if (updateString) updateString += ",";
-      updateString += `${key} = '${key === "docket_date" ? getTimestamp(val) : val}'`;
-    });
+      if (isMinChargeableWeightCol(key)) {
+        const parsedWeight = parseNullablePositiveWeight(val);
+        if (Number.isNaN(parsedWeight)) {
+          handleErr({ msg: `Invalid ${key} value: must be a positive number or empty` }, res, 206);
+          return;
+        }
+        updateString += `${key} = ${parsedWeight === null ? "NULL" : parsedWeight}`;
+      } else {
+        updateString += `${key} = '${key === "docket_date" ? getTimestamp(val) : val}'`;
+      }
+    }
+    if (!updateString) continue;
     query += `${updateString} WHERE company_id = '${formData.company_id}' and destination = '${obj.destination}'`;
     const queryResult = await executeDbQuery(query, res);
     result.push(queryResult);

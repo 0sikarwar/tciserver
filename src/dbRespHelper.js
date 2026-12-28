@@ -1,4 +1,11 @@
-const { sendJsonResp, convertDbDataToJson, getAmountBasedOnCategory } = require("./utils");
+const {
+  sendJsonResp,
+  convertDbDataToJson,
+  getAmountBasedOnCategory,
+  handleErr,
+  isMinChargeableWeightCol,
+  parseNullablePositiveWeight,
+} = require("./utils");
 const { executeDbQuery } = require("./dbConnection");
 const oracledb = require("oracledb");
 const { getKeysString } = require("./tableStructures");
@@ -34,15 +41,24 @@ async function handleAddCompanyResp(query, result, res, formData, rateList) {
 
 async function insertInRateList(rateList, company_id, company_name, res) {
   let insertRateListQuery = "INSERT ALL ";
-  rateList.forEach((obj) => {
+  for (const obj of rateList) {
     const keysString = `company_id, ${getKeysString("rateList", obj)}`;
     let valString = `'${company_id}' `;
-    Object.values(obj).forEach((val) => {
-      if (valString) valString += ",";
-      valString += `'${val}'`;
-    });
+    for (const [key, val] of Object.entries(obj)) {
+      valString += ",";
+      if (isMinChargeableWeightCol(key)) {
+        const parsedWeight = parseNullablePositiveWeight(val);
+        if (Number.isNaN(parsedWeight)) {
+          handleErr({ msg: `Invalid ${key} value: must be a positive number or empty` }, res, 206);
+          return null;
+        }
+        valString += parsedWeight === null ? "NULL" : `${parsedWeight}`;
+      } else {
+        valString += `'${val}'`;
+      }
+    }
     insertRateListQuery += `INTO ADMIN.RATE_LIST_TABLE (${keysString}) VALUES (${valString}) `;
-  });
+  }
   insertRateListQuery += "SELECT null FROM dual";
   const rateListResult = await executeDbQuery(insertRateListQuery, res);
   return rateListResult;
