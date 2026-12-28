@@ -1,0 +1,75 @@
+name: Deploy TCI Server
+
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-tciserver
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Enable Corepack and Install Dependencies
+        run: |
+          corepack enable
+          yarn install --immutable
+
+      - name: Create dbconfig.json from Secret
+        env:
+          DB_CONFIG_JSON: ${{ secrets.DB_CONFIG_JSON }}
+        run: |
+          if [ -z "$DB_CONFIG_JSON" ]; then
+            echo "DB_CONFIG_JSON secret is missing"
+            exit 1
+          fi
+          printf '%s' "$DB_CONFIG_JSON" > src/dbconfig.json
+
+      - name: Build Project
+        run: |
+          rm -rf tci_server
+          yarn webpack --mode production
+          cp package.json yarn.lock tci_server/
+
+      - name: Configure SSH
+        env:
+          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$SERVER_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$SERVER_HOST" >> ~/.ssh/known_hosts
+
+      - name: Copy Build to Server
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+        run: |
+          scp -i ~/.ssh/deploy_key -r ./tci_server "${SERVER_USER}@${SERVER_HOST}:~/"
+
+      - name: Restart Server with PM2
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+        run: |
+          ssh -i ~/.ssh/deploy_key "${SERVER_USER}@${SERVER_HOST}" 'bash -i -c "set -e && cd ~/tci_server && yarn run prod"'
+
+      - name: Cleanup Secrets from Runner
+        if: always()
+        run: |
+          rm -f ~/.ssh/deploy_key src/dbconfig.json
